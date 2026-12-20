@@ -1,46 +1,55 @@
 # Stellar vcpkg registry
 
-This folder is a **vcpkg custom registry** for the Stellar library. Consumers
-add it to their `vcpkg-configuration.json`, then install via `vcpkg install stellar`.
+The repository root hosts the [Stellar port](../ports/stellar) and the
+[version database](../versions). The following manifest installs Stellar
+0.2.0 using a pinned registry baseline.
 
-## Consume from your project
+## Install in manifest mode
 
-```jsonc
-// vcpkg-configuration.json next to your vcpkg.json
+Save `vcpkg-configuration.json` next to your project's `vcpkg.json`.
+
+```json
 {
   "default-registry": {
-    "kind": "git",
-    "baseline": "<vcpkg-commit-sha>",
-    "repository": "https://github.com/microsoft/vcpkg"
+    "kind": "builtin",
+    "baseline": "62159a45e18f3a9ac0548628dcaf74fcb60c6ff9"
   },
   "registries": [
     {
       "kind": "git",
       "repository": "https://github.com/stescobedo92/stellar",
-      "baseline": "<commit-sha-of-this-repo-master>",
+      "baseline": "21f8188d77000e1e882cdc6133da177b2e405c5c",
       "reference": "master",
-      "packages": [ "stellar" ]
+      "packages": ["stellar"]
     }
   ]
 }
 ```
 
-```jsonc
-// vcpkg.json
+Add `stellar` to the dependencies in `vcpkg.json`.
+
+```json
 {
   "name": "my-app",
   "version": "0.0.1",
-  "dependencies": [ "stellar" ]
+  "dependencies": ["stellar"]
 }
 ```
 
-Then in CMake:
+Run `vcpkg install` from the directory containing both files. Configure
+CMake with the vcpkg toolchain and link the imported target to your
+application.
 
 ```cmake
 find_package(stellar CONFIG REQUIRED)
 target_link_libraries(my_app PRIVATE stellar::stellar)
 ```
 
-The port files live under [`ports/stellar/`](ports/stellar) and the version
-ledger under [`versions/`](versions). Both are updated automatically by the
-`publish-vcpkg` GitHub Action on every release.
+```sh
+cmake -S . -B build -DCMAKE_TOOLCHAIN_FILE="$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake"
+cmake --build build
+```
+
+To upgrade, choose a newer Stellar registry baseline containing the desired
+version. The port downloads the source commit recorded in
+[`portfile.cmake`](../ports/stellar/portfile.cmake) and checks its SHA-512 digest.
