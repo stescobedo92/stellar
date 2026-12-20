@@ -5,8 +5,8 @@ set(VCPKG_BUILD_TYPE release)
 vcpkg_from_github(
     OUT_SOURCE_PATH SOURCE_PATH
     REPO        stescobedo92/stellar
-    REF         "v0.1.0"
-    SHA512      9fc4441626ceeaaaf730da8e886e133bec57613e39e51005a3678fd6e9d8163d20232bfe6cd54273f04e53d756bed475fd1d9fd70c7758b64fd20198ad80ce3d
+    REF         "7eb3dc479a7dcb81638cc5a76f77331dcfea2d60"
+    SHA512      c26b3e2f19133d53d4a326dab0814c832e99ddf8ab44cd0b5e2482bb4858e8cb04401f0be9363e9bbc66ef5d36385a85c88292d42b98b7c572ad3be9cea481f7
 )
 
 vcpkg_cmake_configure(
