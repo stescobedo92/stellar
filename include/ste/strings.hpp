@@ -14,8 +14,10 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <iterator>
 #include <optional>
 #include <ranges>
@@ -23,6 +25,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -305,6 +308,45 @@ template <std::same_as<char>... Chars>
     return out;
 }
 
+enum class Utf8Error { InvalidInput, InvalidSuffix };
+
+namespace detail {
+// Validate all bytes, including the discarded tail. The returned index is the
+// last complete code point boundary at or before the requested byte limit.
+inline std::optional<std::size_t> utf8_prefix(std::string_view s, std::size_t limit) noexcept {
+    std::size_t boundary = 0;
+    for (std::size_t i = 0; i < s.size();) {
+        const auto lead = static_cast<unsigned char>(s[i++]);
+        if (lead >= 0x80) {
+            if (lead < 0xC2 || lead > 0xF4) return std::nullopt;
+            const std::size_t count = lead < 0xE0 ? 1 : lead < 0xF0 ? 2 : 3;
+            if (s.size() - i < count) return std::nullopt;
+            const auto second = static_cast<unsigned char>(s[i]);
+            // Exclude overlong encodings, UTF-16 surrogates and values above U+10FFFF.
+            if ((lead == 0xE0 && second < 0xA0) || (lead == 0xED && second > 0x9F) ||
+                (lead == 0xF0 && second < 0x90) || (lead == 0xF4 && second > 0x8F))
+                return std::nullopt;
+            for (std::size_t j = 0; j < count; ++j)
+                if ((static_cast<unsigned char>(s[i++]) & 0xC0) != 0x80) return std::nullopt;
+        }
+        if (i <= limit) boundary = i;
+    }
+    return boundary;
+}
+}  // namespace detail
+
+[[nodiscard]] inline std::expected<std::string, Utf8Error>
+TruncateUtf8(std::string_view input, std::size_t max_bytes, std::string_view suffix = "...") {
+    if (!detail::utf8_prefix(suffix, suffix.size())) return std::unexpected(Utf8Error::InvalidSuffix);
+    if (input.size() <= max_bytes || suffix.size() > max_bytes) suffix = {};
+    const auto prefix = detail::utf8_prefix(input, max_bytes - suffix.size());
+    if (!prefix) return std::unexpected(Utf8Error::InvalidInput);
+    std::string result;
+    result.reserve(*prefix + suffix.size());
+    result.append(input.substr(0, *prefix)).append(suffix);
+    return result;
+}
+
 [[nodiscard]] inline std::string PadLeft(std::string_view input, std::size_t total_width, char pad = ' ') {
     if (input.size() >= total_width) return std::string(input);
     std::string out;
@@ -350,6 +392,24 @@ std::string_view Right(S&&, std::size_t) = delete;
 // ============================================================================
 //  Extras — classification / counting
 // ============================================================================
+
+enum class ParseIntError { InvalidBase, InvalidFormat, OutOfRange, TrailingCharacters };
+
+template <std::integral T>
+    requires (!std::same_as<T, bool> && std::same_as<T, std::remove_cv_t<T>> &&
+              requires(const char* p, T& v) { std::from_chars(p, p, v, 10); })
+[[nodiscard]] inline std::expected<T, ParseIntError>
+TryParseInt(std::string_view input, int base = 10) noexcept {
+    if (base < 2 || base > 36) return std::unexpected(ParseIntError::InvalidBase);
+    if (input.empty()) return std::unexpected(ParseIntError::InvalidFormat);
+    T value{};
+    const auto* last = input.data() + input.size();
+    const auto [ptr, ec] = std::from_chars(input.data(), last, value, base);
+    if (ec == std::errc::result_out_of_range) return std::unexpected(ParseIntError::OutOfRange);
+    if (ec != std::errc{}) return std::unexpected(ParseIntError::InvalidFormat);
+    if (ptr != last) return std::unexpected(ParseIntError::TrailingCharacters);
+    return value;
+}
 
 [[nodiscard]] constexpr bool IsNumeric(std::string_view s) noexcept {
     if (s.empty()) return false;
@@ -412,6 +472,21 @@ void SplitView(S&&, char) = delete;
     return out;
 }
 
+// Preserve empty fields. With a finite limit the last field owns the unsplit tail.
+[[nodiscard]] inline std::vector<std::string>
+SplitOwned(std::string_view s, char sep, std::size_t max_parts = std::string_view::npos) {
+    std::vector<std::string> fields;
+    if (max_parts == 0) return fields;
+    while (fields.size() < max_parts - 1) {
+        const auto end = s.find(sep);
+        if (end == s.npos) break;
+        fields.emplace_back(s.substr(0, end));
+        s.remove_prefix(end + 1);
+    }
+    fields.emplace_back(s);
+    return fields;
+}
+
 // Lazy lightweight split — returns a std::ranges::split_view-like range.
 [[nodiscard]] inline auto SplitView(std::string_view s, char sep) {
     return s | std::views::split(sep) | std::views::transform([](auto&& sub) {
@@ -457,6 +532,50 @@ void SplitView(S&&, char) = delete;
         prev.swap(curr);
     }
     return prev[b.size()];
+}
+
+// Banded edit distance. Only columns within k of the diagonal can participate
+// in a solution costing at most k edits. Row offsets keep memory O(min(n, k)+1).
+[[nodiscard]] inline std::optional<std::size_t>
+LevenshteinAtMost(std::string_view a, std::string_view b, std::size_t k) {
+    if (a.size() < b.size()) std::swap(a, b);
+    if (a.size() - b.size() > k) return std::nullopt;
+    while (!b.empty() && a.front() == b.front()) {
+        a.remove_prefix(1);
+        b.remove_prefix(1);
+    }
+    while (!b.empty() && a.back() == b.back()) {
+        a.remove_suffix(1);
+        b.remove_suffix(1);
+    }
+    if (b.empty()) return a.size();
+    if (k == 0) return std::nullopt;
+    if (k >= a.size()) return LevenshteinDistance(a, b);
+
+    const auto n = b.size();
+    const auto width = k >= n / 2 ? n + 1 : 2 * k + 1;
+    std::vector<std::size_t> prev(width), curr(width);
+    std::size_t lo = 0, hi = std::min(k, n);
+    for (std::size_t j = 0; j <= hi; ++j) prev[j] = j;
+    for (std::size_t i = 1; i <= a.size(); ++i) {
+        const auto first = i > k ? i - k : 0;
+        const auto last = i >= n || k >= n - i ? n : i + k;
+        auto best = k + 1;
+        for (auto j = first; j <= last; ++j) {
+            auto cost = k + 1;
+            if (j > first) cost = std::min(cost, curr[j - first - 1] + 1);
+            if (j <= hi) cost = std::min(cost, prev[j - lo] + 1);
+            if (j > lo) cost = std::min(cost, prev[j - lo - 1] + (a[i - 1] != b[j - 1]));
+            curr[j - first] = cost;
+            best = std::min(best, cost);
+        }
+        if (best > k) return std::nullopt;
+        prev.swap(curr);
+        lo = first;
+        hi = last;
+    }
+    if (prev[n - lo] > k) return std::nullopt;
+    return prev[n - lo];
 }
 
 // ============================================================================
@@ -632,6 +751,19 @@ public:
         return ste::Split(*this, sep, keep_empty);
     }
     void Split(char, bool = true) const && = delete;
+    [[nodiscard]] auto SplitOwned(char sep, std::size_t limit = npos) const {
+        return ste::SplitOwned(*this, sep, limit);
+    }
+    template <std::integral T>
+    [[nodiscard]] auto TryParseInt(int base = 10) const noexcept {
+        return ste::TryParseInt<T>(*this, base);
+    }
+    [[nodiscard]] auto TruncateUtf8(std::size_t bytes, std::string_view suffix = "...") const {
+        return ste::TruncateUtf8(*this, bytes, suffix);
+    }
+    [[nodiscard]] auto LevenshteinAtMost(std::string_view other, std::size_t k) const {
+        return ste::LevenshteinAtMost(*this, other, k);
+    }
     [[nodiscard]] str ReplaceAll(std::string_view from, std::string_view to) const {
         return str(ste::ReplaceAll(*this, from, to));
     }

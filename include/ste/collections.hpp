@@ -156,6 +156,15 @@ template <std::ranges::input_range R, class KeyFn>
     return out;
 }
 
+// Count occurrences directly without retaining copies of each group.
+template <std::ranges::input_range R, class KeyFn>
+[[nodiscard]] inline auto CountBy(R&& range, KeyFn key) {
+    using Key = detail::stored_value_t<std::invoke_result_t<KeyFn&, std::ranges::range_reference_t<R>>>;
+    std::unordered_map<Key, std::size_t> counts;
+    for (auto&& v : range) ++counts[Key(std::invoke(key, v))];
+    return counts;
+}
+
 // ============================================================================
 //  ToDictionary / ToUnorderedMap
 // ============================================================================

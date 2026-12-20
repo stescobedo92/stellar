@@ -18,6 +18,8 @@
 //  JoinAsync snapshots its input before returning. Futures are awaited in order.
 #pragma once
 
+#include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <coroutine>
 #include <exception>
@@ -26,8 +28,11 @@
 #include <mutex>
 #include <optional>
 #include <ranges>
+#include <stdexcept>
+#include <stop_token>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -257,6 +262,71 @@ JoinAsync(R&& range, Fn formatter, std::string separator = "") {
                 first = false;
             }
             return out;
+        });
+}
+
+namespace detail {
+template <class Fn, class T>
+decltype(auto) invoke_transform(Fn& fn, const T& item, std::stop_token token) {
+    if constexpr (std::invocable<Fn&, const T&, std::stop_token>)
+        return std::invoke(fn, item, token);
+    else
+        return std::invoke(fn, item);
+}
+}  // namespace detail
+
+// One independent callable per worker. Results keep input order even when
+// individual calls finish out of order. No worker outlives the returned future.
+template <std::ranges::input_range R, std::copy_constructible Fn>
+[[nodiscard]] inline auto TransformAsync(R&& range, Fn transform, std::size_t max_concurrency,
+                                         std::stop_token cancellation = {}) {
+    if (!max_concurrency) throw std::invalid_argument("TransformAsync: zero concurrency");
+    auto values = detail::snapshot(std::forward<R>(range));
+    using T = typename decltype(values)::value_type;
+    using Result = detail::stored_value_t<decltype(detail::invoke_transform(
+        transform, std::declval<const T&>(), cancellation))>;
+    static_assert(std::is_object_v<Result>, "TransformAsync requires a value result");
+
+    return std::async(std::launch::async,
+        [items = std::move(values), fn = std::move(transform), max_concurrency, cancellation] {
+            std::stop_source stop;
+            std::stop_callback cancel(cancellation, [&] { stop.request_stop(); });
+            std::atomic<std::size_t> next{0};
+            std::vector<std::optional<Result>> slots(items.size());
+            std::once_flag failed;
+            std::exception_ptr error;
+            auto worker = [&, work = fn]() mutable {
+                try {
+                    while (!stop.stop_requested()) {
+                        const auto i = next.fetch_add(1, std::memory_order_relaxed);
+                        if (i >= items.size()) break;
+                        slots[i].emplace(detail::invoke_transform(work, items[i], stop.get_token()));
+                    }
+                } catch (...) {
+                    std::call_once(failed, [&] { error = std::current_exception(); });
+                    stop.request_stop();
+                }
+            };
+            // The coordinator also runs work, so the limit counts all threads.
+            const auto count = std::min(max_concurrency, items.size());
+            {
+                std::vector<std::jthread> workers;
+                try {
+                    if (count > 1) workers.reserve(count - 1);
+                    for (std::size_t i = 1; i < count && !stop.stop_requested(); ++i)
+                        workers.emplace_back(worker);
+                    worker();
+                } catch (...) {
+                    stop.request_stop();
+                    throw;
+                }
+            }
+            if (error) std::rethrow_exception(error);
+            if (stop.stop_requested()) throw std::system_error(std::make_error_code(std::errc::operation_canceled));
+            std::vector<Result> results;
+            results.reserve(slots.size());
+            for (auto& slot : slots) results.emplace_back(std::move(slot).value());
+            return results;
         });
 }
 

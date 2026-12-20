@@ -38,8 +38,8 @@ TEST(Strings, IsNullOrWhiteSpace) { EXPECT_TRUE(ste::IsNullOrWhiteSpace("   \t\n
 
 TEST(Strings, MatchesPattern_Ok)    { EXPECT_TRUE (ste::MatchesPattern("hello123", R"(\d+)")); }
 TEST(Strings, MatchesPattern_Fail)  { EXPECT_FALSE(ste::MatchesPattern("hello",    R"(\d+)")); }
-TEST(Strings, MatchesPattern_EmptyInput)   { EXPECT_THROW(ste::MatchesPattern("", ".*"), std::invalid_argument); }
-TEST(Strings, MatchesPattern_EmptyPattern) { EXPECT_THROW(ste::MatchesPattern("x", ""), std::invalid_argument); }
+TEST(Strings, MatchesPattern_EmptyInput)   { EXPECT_THROW((void)ste::MatchesPattern("", ".*"), std::invalid_argument); }
+TEST(Strings, MatchesPattern_EmptyPattern) { EXPECT_THROW((void)ste::MatchesPattern("x", ""), std::invalid_argument); }
 
 TEST(Strings, RemoveCharacters_View) { EXPECT_EQ(ste::RemoveCharacters("hello world", "lo"), "he wrd"); }
 TEST(Strings, RemoveCharacters_Pack) { EXPECT_EQ(ste::RemoveCharacters("hello world", 'l', 'o'), "he wrd"); }
