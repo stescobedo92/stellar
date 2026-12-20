@@ -7,7 +7,7 @@ from conan import ConanFile
 from conan.errors import ConanInvalidConfiguration
 from conan.tools.build import check_min_cppstd
 from conan.tools.cmake import CMake, CMakeToolchain, cmake_layout
-from conan.tools.files import copy, get
+from conan.tools.files import copy
 from conan.tools.scm import Version
 
 required_conan_version = ">=2.0.0"
@@ -15,7 +15,7 @@ required_conan_version = ">=2.0.0"
 
 class StellarConan(ConanFile):
     name = "stellar"
-    version = "0.1.0"
+    version = "0.2.0"
     description = (
         "Header-only C++23 toolkit extensions (ste::) — string, collection, "
         "async and StringBuilder utilities."
@@ -30,10 +30,7 @@ class StellarConan(ConanFile):
     settings = "os", "arch", "compiler", "build_type"
     no_copy_source = True
 
-    # Files that are packaged into the exported recipe. When published to
-    # conan-center-index, only the recipe is committed; the source is fetched
-    # via conan.tools.files.get() at build time. For local `conan create`,
-    # exports_sources is used instead.
+    # The Conan Center recipe under packaging/conan fetches a verified archive.
     exports_sources = (
         "CMakeLists.txt",
         "cmake/*",
@@ -78,6 +75,7 @@ class StellarConan(ConanFile):
         tc.variables["STELLAR_BUILD_TESTS"]      = False
         tc.variables["STELLAR_BUILD_BENCHMARKS"] = False
         tc.variables["STELLAR_BUILD_EXAMPLES"]   = False
+        tc.variables["STELLAR_ENABLE_WARNINGS"]  = False
         tc.generate()
 
     def build(self):

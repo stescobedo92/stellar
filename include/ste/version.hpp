@@ -2,9 +2,9 @@
 #pragma once
 
 #define STELLAR_VERSION_MAJOR 0
-#define STELLAR_VERSION_MINOR 1
+#define STELLAR_VERSION_MINOR 2
 #define STELLAR_VERSION_PATCH 0
-#define STELLAR_VERSION_STRING "0.1.0"
+#define STELLAR_VERSION_STRING "0.2.0"
 
 namespace ste {
 inline constexpr int  kVersionMajor = STELLAR_VERSION_MAJOR;

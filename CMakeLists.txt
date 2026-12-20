@@ -1,23 +1,23 @@
 cmake_minimum_required(VERSION 3.25)
 
 project(stellar
-    VERSION 0.1.0
-    DESCRIPTION "Stellar Toolkit Extensions — zero-allocation, coroutine-ready C++23 utilities (ste::)"
+    VERSION 0.2.0
+    DESCRIPTION "Stellar Toolkit Extensions — header-only C++23 utilities (ste::)"
     LANGUAGES CXX
 )
 
 # -------- Options --------
-option(STELLAR_BUILD_TESTS       "Build unit tests with GoogleTest"       ON)
-option(STELLAR_BUILD_BENCHMARKS  "Build micro-benchmarks with Google Benchmark" ON)
-option(STELLAR_BUILD_EXAMPLES    "Build example programs"                 ON)
-option(STELLAR_ENABLE_WARNINGS   "Enable strict warnings"                 ON)
+option(STELLAR_BUILD_TESTS       "Build unit tests with GoogleTest" ${PROJECT_IS_TOP_LEVEL})
+option(STELLAR_BUILD_BENCHMARKS  "Build micro-benchmarks with Google Benchmark" ${PROJECT_IS_TOP_LEVEL})
+option(STELLAR_BUILD_EXAMPLES    "Build example programs" ${PROJECT_IS_TOP_LEVEL})
+option(STELLAR_ENABLE_WARNINGS   "Enable strict warnings" ${PROJECT_IS_TOP_LEVEL})
 
 # -------- Global settings --------
 set(CMAKE_CXX_STANDARD           23)
 set(CMAKE_CXX_STANDARD_REQUIRED  ON)
 set(CMAKE_CXX_EXTENSIONS         OFF)
 
-if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+if(PROJECT_IS_TOP_LEVEL AND NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
 endif()
 
@@ -49,10 +49,11 @@ if(STELLAR_BUILD_TESTS)
     FetchContent_Declare(
         googletest
         GIT_REPOSITORY https://github.com/google/googletest.git
-        GIT_TAG        v1.15.2
-        GIT_SHALLOW    TRUE
+        GIT_TAG        b514bdc898e2951020cbdca1304b75f5950d1f59 # v1.15.2
     )
     set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
+    set(INSTALL_GTEST OFF)
+    set(BUILD_GMOCK OFF)
     FetchContent_MakeAvailable(googletest)
 
     add_subdirectory(tests)
@@ -66,8 +67,7 @@ if(STELLAR_BUILD_BENCHMARKS)
     FetchContent_Declare(
         googlebenchmark
         GIT_REPOSITORY https://github.com/google/benchmark.git
-        GIT_TAG        v1.9.0
-        GIT_SHALLOW    TRUE
+        GIT_TAG        12235e24652fc7f809373e7c11a5f73c5763fc4c # v1.9.0
     )
     FetchContent_MakeAvailable(googlebenchmark)
 
