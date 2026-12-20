@@ -2,7 +2,7 @@ name: Documentation
 
 on:
   push:
-    branches: [master, docs/stellar-guide]
+    branches: [master]
     paths: ['docs/**', '.github/workflows/docs.yml']
   pull_request:
     paths: ['docs/**', '.github/workflows/docs.yml', 'include/**']
@@ -43,10 +43,7 @@ jobs:
           path: docs/.vitepress/dist
 
   publish:
-    if: >-
-      github.event_name != 'pull_request' &&
-      (github.ref == 'refs/heads/master' ||
-       (github.ref == 'refs/heads/docs/stellar-guide' && github.actor == github.repository_owner))
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 10
