@@ -5,10 +5,14 @@ on:
     branches: [master]
   pull_request:
     branches: [master]
+  workflow_call:
+
+permissions:
+  contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
@@ -18,81 +22,94 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-24.04
-            cxx: g++-13
-            cc:  gcc-13
-          - os: ubuntu-24.04
-            cxx: clang++-18
-            cc:  clang-18
-          - os: windows-2022
-            cxx: cl
-            cc:  cl
-          - os: macos-14
-            cxx: clang++
-            cc:  clang
-
+          - { os: ubuntu-24.04, cxx: g++-13, cc: gcc-13 }
+          - { os: ubuntu-latest, cxx: clang++, cc: clang }
+          - { os: windows-2022, cxx: cl, cc: cl }
+          - { os: macos-15, cxx: g++-15, cc: gcc-15 }
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Ninja
-        uses: seanmiddleditch/gha-setup-ninja@v5
-
-      - name: Install clang-18 (Ubuntu)
-        if: matrix.cxx == 'clang++-18'
-        run: |
-          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/llvm.asc
-          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-18 main" | sudo tee /etc/apt/sources.list.d/llvm.list
-          sudo apt-get update
-          sudo apt-get install -y clang-18 libc++-18-dev libc++abi-18-dev
-
-      - name: Configure MSVC environment
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: ilammy/msvc-dev-cmd@a102174a2b586eec2ea151a69e6fd14404a8ce7c # v1.13.0
         if: runner.os == 'Windows'
-        uses: ilammy/msvc-dev-cmd@v1
-
-      - name: Configure
+      - name: Build the source archive for this commit
+        shell: bash
         env:
-          CC:  ${{ matrix.cc }}
+          CC: ${{ matrix.cc }}
           CXX: ${{ matrix.cxx }}
-        run: cmake --preset default -DCMAKE_BUILD_TYPE=Release
+        run: |
+          set -euo pipefail
+          git -c core.autocrlf=false archive --format=tar.gz --prefix=source/ -o source.tar.gz "$GITHUB_SHA"
+          tar -xzf source.tar.gz
+          cd source
+          cmake --preset default
+          cmake --build --preset default --parallel 3
+          ctest --preset default --no-tests=error
 
-      - name: Build
-        run: cmake --build --preset default --parallel
-
-      - name: Test
-        working-directory: build/default
-        run: ctest --output-on-failure -C Release
+  sanitizer:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        sanitizer: ['address,undefined', thread]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Run instrumented tests
+        env:
+          SANITIZER: ${{ matrix.sanitizer }}
+          TSAN_OPTIONS: halt_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1
+        run: |
+          cmake --preset debug -DSTELLAR_BUILD_BENCHMARKS=OFF -DSTELLAR_BUILD_EXAMPLES=OFF \
+            -DCMAKE_CXX_FLAGS="-fsanitize=$SANITIZER -fno-omit-frame-pointer"
+          cmake --build --preset debug --parallel 2
+          ctest --test-dir build/debug --no-tests=error --output-on-failure
 
   conan-smoke:
-    name: conan create
-    runs-on: ubuntu-24.04
-    needs: build
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, windows-2022, macos-15]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with: { python-version: '3.12' }
-      - run: |
-          pip install --upgrade conan
-          conan profile detect --force
-          conan create . --version=0.1.0 --build=missing \
-            -s compiler.cppstd=23
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.12'
+      - uses: ilammy/msvc-dev-cmd@a102174a2b586eec2ea151a69e6fd14404a8ce7c # v1.13.0
+        if: runner.os == 'Windows'
+      - name: Test both recipes with a local archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == macOS ]]; then export CC=gcc-15 CXX=g++-15; fi
+          python -m pip install --require-hashes -r .github/conan-requirements.txt
+          python -B -m unittest discover -s scripts
+          version=$(python scripts/packages.py check)
+          git -c core.autocrlf=false archive --format=tar.gz --prefix=stellar/ -o source.tar.gz "$GITHUB_SHA"
+          python scripts/packages.py local-conan --archive source.tar.gz --repo ci-cci
+          conan profile detect
+          conan create . --no-remote -s compiler.cppstd=23
+          conan create ci-cci/recipes/stellar/all --version="$version" --no-remote -s compiler.cppstd=23
 
   vcpkg-smoke:
-    name: vcpkg port build
     runs-on: ubuntu-24.04
-    needs: build
     steps:
-      - uses: actions/checkout@v4
-      - name: Bootstrap vcpkg
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: microsoft/vcpkg
+          ref: 62159a45e18f3a9ac0548628dcaf74fcb60c6ff9
+          path: vcpkg
+          persist-credentials: false
+      - name: Install from the committed registry and run a fresh consumer
         run: |
-          git clone --depth=1 https://github.com/microsoft/vcpkg.git "$HOME/vcpkg"
-          "$HOME/vcpkg/bootstrap-vcpkg.sh"
-      - name: Copy port into vcpkg tree
-        run: |
-          mkdir -p "$HOME/vcpkg/ports/stellar"
-          cp packaging/vcpkg/vcpkg.json packaging/vcpkg/portfile.cmake packaging/vcpkg/usage "$HOME/vcpkg/ports/stellar/"
-      - name: Install from local port (skip-sha on dev build)
-        run: |
-          export VCPKG_KEEP_ENV_VARS=SKIP_SHA
-          # Dev: point portfile at HEAD so SHA is not validated
-          sed -i 's|SHA512      0|SHA512      0\n    HEAD_REF    master|' "$HOME/vcpkg/ports/stellar/portfile.cmake" || true
-          "$HOME/vcpkg/vcpkg" install stellar --head --overlay-ports="$HOME/vcpkg/ports" || true
+          python3 scripts/packages.py check
+          ./vcpkg/bootstrap-vcpkg.sh -disableMetrics
+          python3 -B scripts/test_registry.py ./vcpkg

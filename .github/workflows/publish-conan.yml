@@ -1,219 +1,86 @@
 name: Publish Conan
 
 on:
-  workflow_dispatch:
+  workflow_call:
     inputs:
-      version:
-        description: 'Version (e.g. 0.1.0)'
-        required: true
-      submit_cci_pr:
-        description: 'Open PR to conan-io/conan-center-index?'
-        required: false
-        type: boolean
-        default: true
-      upload_to_artifactory:
-        description: 'Upload built recipe to CONAN_REMOTE_URL?'
-        required: false
-        type: boolean
-        default: false
-  release:
-    types: [published]
+      version: { type: string, required: true }
+      submit_cci_pr: { type: boolean, default: false }
+      upload_to_artifactory: { type: boolean, default: false }
+    secrets:
+      FORK_OWNER: { required: false }
+      FORK_PAT: { required: false }
+      REMOTE_URL: { required: false }
+      REMOTE_USER: { required: false }
+      REMOTE_PASSWORD: { required: false }
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 jobs:
-  # ------------------------------------------------------------------
-  # 1) Always validate the recipe with `conan create` on Linux + Windows
-  # ------------------------------------------------------------------
-  conan-create:
-    name: conan create (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, windows-2022, macos-14]
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
-        with: { python-version: '3.12' }
-
-      - run: pip install --upgrade conan
-
-      - name: Resolve version
-        id: v
-        shell: bash
-        run: |
-          if [[ "${{ github.event_name }}" == "release" ]]; then
-            VERSION="${GITHUB_REF_NAME#v}"
-          else
-            VERSION="${{ inputs.version }}"
-          fi
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-
-      - name: Configure MSVC
-        if: runner.os == 'Windows'
-        uses: ilammy/msvc-dev-cmd@v1
-
-      - name: conan profile detect
-        shell: bash
-        run: conan profile detect --force
-
-      - name: conan create
-        shell: bash
-        run: |
-          conan create . \
-            --version=${{ steps.v.outputs.version }} \
-            --build=missing \
-            -s compiler.cppstd=23
-
-  # ------------------------------------------------------------------
-  # 2) Upload to a private / Artifactory remote if configured
-  # ------------------------------------------------------------------
-  upload-artifactory:
-    name: Upload to private remote
-    needs: conan-create
+  publish:
+    if: inputs.submit_cci_pr || inputs.upload_to_artifactory
     runs-on: ubuntu-24.04
-    if: github.event_name == 'release' || inputs.upload_to_artifactory == true
+    env:
+      VERSION: ${{ inputs.version }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with: { python-version: '3.12' }
-      - run: pip install --upgrade conan
-
-      - name: Resolve version
-        id: v
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.12'
+      - name: Verify the exact published source and build the requested recipes
         run: |
-          if [[ "${{ github.event_name }}" == "release" ]]; then
-            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
-          else
-            echo "version=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Configure remote + upload
+          set -euo pipefail
+          python scripts/packages.py check --version="$VERSION"
+          python -m pip install --require-hashes -r .github/conan-requirements.txt
+          conan profile detect
+          conan create . --no-remote -s compiler.cppstd=23
+      - name: Build the Conan Center recipe with pinned sources
+        if: inputs.submit_cci_pr
+        run: |
+          set -euo pipefail
+          git clone --depth=1 https://github.com/conan-io/conan-center-index.git cci
+          curl -fsSL --retry 3 "https://github.com/$GITHUB_REPOSITORY/archive/$GITHUB_SHA.tar.gz" -o source.tar.gz
+          python scripts/packages.py conan --version="$VERSION" --repo cci --archive source.tar.gz
+          git -C cci add recipes/stellar
+          python -m py_compile cci/recipes/stellar/all/conanfile.py
+          CONAN_HOME="$RUNNER_TEMP/cci-home" conan profile detect
+          CONAN_HOME="$RUNNER_TEMP/cci-home" conan create cci/recipes/stellar/all \
+            --version="$VERSION" --no-remote -s compiler.cppstd=23
+      - name: Upload only the local package to the configured remote
+        if: inputs.upload_to_artifactory
         env:
-          CONAN_REMOTE_URL:  ${{ secrets.CONAN_REMOTE_URL }}
-          CONAN_REMOTE_USER: ${{ secrets.CONAN_REMOTE_USER }}
-          CONAN_REMOTE_PWD:  ${{ secrets.CONAN_REMOTE_PWD }}
+          REMOTE_URL: ${{ secrets.REMOTE_URL }}
+          CONAN_LOGIN_USERNAME_STELLAR: ${{ secrets.REMOTE_USER }}
+          CONAN_PASSWORD_STELLAR: ${{ secrets.REMOTE_PASSWORD }}
         run: |
-          if [[ -z "$CONAN_REMOTE_URL" ]]; then
-            echo "::notice::No CONAN_REMOTE_URL secret — skipping upload."
+          set -euo pipefail
+          if [[ -z "$REMOTE_URL" ]]; then
+            echo "::notice::No private remote configured"
             exit 0
           fi
-          conan profile detect --force
-          conan remote add stellar-remote "$CONAN_REMOTE_URL" --force
-          conan remote login stellar-remote "$CONAN_REMOTE_USER" -p "$CONAN_REMOTE_PWD"
-          conan create . --version=${{ steps.v.outputs.version }} --build=missing -s compiler.cppstd=23
-          conan upload "stellar/${{ steps.v.outputs.version }}" --remote=stellar-remote --confirm
-
-  # ------------------------------------------------------------------
-  # 3) Open a PR against conan-io/conan-center-index
-  #
-  # Pre-requisites (one-time setup by the maintainer):
-  #   - Fork conan-io/conan-center-index to your account
-  #   - Create PAT with "repo" scope → secret CONAN_CCI_FORK_PAT
-  #   - Set secret CONAN_CCI_FORK_OWNER to your GitHub username
-  # ------------------------------------------------------------------
-  submit-cci-pr:
-    name: PR to conan-center-index
-    needs: conan-create
-    runs-on: ubuntu-24.04
-    if: (github.event_name == 'workflow_dispatch' && inputs.submit_cci_pr == true) || github.event_name == 'release'
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Resolve version + tarball sha256
-        id: rel
-        run: |
-          if [[ "${{ github.event_name }}" == "release" ]]; then
-            V="${GITHUB_REF_NAME#v}"
-          else
-            V="${{ inputs.version }}"
-          fi
-          URL="https://github.com/${GITHUB_REPOSITORY}/archive/refs/tags/v${V}.tar.gz"
-          curl -fsSL -o src.tar.gz "$URL"
-          SHA=$(sha256sum src.tar.gz | awk '{print $1}')
-          echo "version=${V}"   >> "$GITHUB_OUTPUT"
-          echo "url=${URL}"     >> "$GITHUB_OUTPUT"
-          echo "sha256=${SHA}"  >> "$GITHUB_OUTPUT"
-
-      - name: Clone conan-center-index fork
+          [[ "$REMOTE_URL" == https://* && -n "$CONAN_LOGIN_USERNAME_STELLAR" && -n "$CONAN_PASSWORD_STELLAR" ]]
+          conan remote add stellar "$REMOTE_URL"
+          conan remote auth stellar --force -cc core:non_interactive=True
+          conan upload "stellar/$VERSION" --remote=stellar --confirm -cc core:non_interactive=True
+      - name: Submit tested recipe to Conan Center
+        if: inputs.submit_cci_pr
         env:
-          GH_TOKEN: ${{ secrets.CONAN_CCI_FORK_PAT }}
-          FORK:     ${{ secrets.CONAN_CCI_FORK_OWNER }}
+          GH_TOKEN: ${{ secrets.FORK_PAT }}
+          OWNER: ${{ secrets.FORK_OWNER }}
         run: |
-          if [[ -z "$GH_TOKEN" || -z "$FORK" ]]; then
-            echo "::notice::CONAN_CCI_FORK_PAT / CONAN_CCI_FORK_OWNER not set — skipping PR."
+          set -euo pipefail
+          if [[ -z "$GH_TOKEN" && -z "$OWNER" ]]; then
+            echo "::notice::No Conan Center fork configured"
             exit 0
           fi
-          git clone --depth=1 "https://x-access-token:${GH_TOKEN}@github.com/${FORK}/conan-center-index.git" cci
-          cd cci
-          git remote add upstream https://github.com/conan-io/conan-center-index.git
-          git fetch upstream master --depth=1
-          git checkout -B "stellar/${{ steps.rel.outputs.version }}" upstream/master
-
-      - name: Scaffold / update recipes/stellar
-        run: |
-          if [[ ! -d cci ]]; then exit 0; fi
-          V="${{ steps.rel.outputs.version }}"
-          DIR=cci/recipes/stellar
-          mkdir -p "$DIR/all/test_package/src"
-
-          # conandata.yml (CCI fetches the source using this)
-          cat > "$DIR/all/conandata.yml" <<EOF
-          sources:
-            "${V}":
-              url: "${{ steps.rel.outputs.url }}"
-              sha256: "${{ steps.rel.outputs.sha256 }}"
-          EOF
-
-          # config.yml — folder routing
-          cat > "$DIR/config.yml" <<EOF
-          versions:
-            "${V}":
-              folder: all
-          EOF
-
-          # The actual recipe — modelled after ours but using tools.files.get()
-          cp conanfile.py "$DIR/all/conanfile.py"
-          python - <<'PY'
-          import pathlib, re
-          p = pathlib.Path("cci/recipes/stellar/all/conanfile.py")
-          s = p.read_text()
-          # Replace exports_sources with source() method using tools.files.get()
-          s = re.sub(r'exports_sources[^\n]+\n(\s+"[^\n]+\n)+', '', s)
-          if "def source(self)" not in s:
-              s = s.replace(
-                  "def layout(self):",
-                  "def source(self):\n"
-                  "        from conan.tools.files import get\n"
-                  "        get(self, **self.conan_data[\"sources\"][self.version], strip_root=True)\n\n"
-                  "    def layout(self):",
-              )
-          p.write_text(s)
-          PY
-
-          # test_package
-          cp test_package/conanfile.py "$DIR/all/test_package/conanfile.py"
-          cp test_package/CMakeLists.txt "$DIR/all/test_package/CMakeLists.txt"
-          cp test_package/src/smoke.cpp "$DIR/all/test_package/src/smoke.cpp"
-
-      - name: Commit + open PR
-        env:
-          GH_TOKEN: ${{ secrets.CONAN_CCI_FORK_PAT }}
-          FORK:     ${{ secrets.CONAN_CCI_FORK_OWNER }}
-        run: |
-          if [[ -z "$GH_TOKEN" || -z "$FORK" ]]; then exit 0; fi
-          V="${{ steps.rel.outputs.version }}"
-          cd cci
-          git add recipes/stellar
-          git -c user.name=github-actions -c user.email=actions@github.com commit -m "stellar: add version ${V}"
-          git push -u origin "stellar/${V}"
-          gh pr create \
-            --repo conan-io/conan-center-index \
-            --base master \
-            --head "${FORK}:stellar/${V}" \
-            --title "stellar/${V}" \
-            --body  "Adds stellar ${V}. Header-only C++23 utilities.\n\nSHA256 for tarball is pinned in conandata.yml."
+          [[ "$OWNER" =~ ^[a-zA-Z0-9-]+$ && -n "$GH_TOKEN" ]]
+          branch="stellar/$VERSION"
+          git -C cci -c user.name=github-actions[bot] -c user.email=41898282+github-actions[bot]@users.noreply.github.com \
+            commit -m "stellar: add $VERSION"
+          git -C cci -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
+            push "https://github.com/$OWNER/conan-center-index.git" "HEAD:refs/heads/$branch"
+          gh pr create --repo conan-io/conan-center-index --base master --head "$OWNER:$branch" \
+            --title "stellar/$VERSION" --body "Add the tested Stellar $VERSION recipe and source checksum."

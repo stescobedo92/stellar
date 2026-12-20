@@ -1,151 +1,95 @@
 name: Publish vcpkg
 
 on:
-  workflow_dispatch:
+  workflow_call:
     inputs:
-      version:
-        description: 'Version (e.g. 0.1.0)'
-        required: true
-      sha512:
-        description: 'SHA512 of the GitHub Release tarball'
-        required: true
-      submit_upstream_pr:
-        description: 'Also open a PR to microsoft/vcpkg?'
-        required: false
-        type: boolean
-        default: false
-  release:
-    types: [published]
+      version: { type: string, required: true }
+      submit_upstream_pr: { type: boolean, default: false }
+    secrets:
+      FORK_OWNER: { required: false }
+      FORK_PAT: { required: false }
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 jobs:
-  # ------------------------------------------------------------------
-  # 1) Update the self-hosted custom registry in this same repo so that
-  #    users consuming via vcpkg-configuration.json get the new version
-  #    immediately without waiting for a PR to microsoft/vcpkg.
-  # ------------------------------------------------------------------
-  update-self-hosted-registry:
-    name: Update self-hosted registry
+  registry:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ inputs.version }}
     steps:
-      - uses: actions/checkout@v4
-        with: { fetch-depth: 0 }
-
-      - name: Resolve inputs
-        id: in
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Prepare a new immutable registry entry
+        id: prepare
         run: |
-          if [[ "${{ github.event_name }}" == "release" ]]; then
-            VERSION="${GITHUB_REF_NAME#v}"
-            # Compute SHA512 of the release tarball by downloading it
-            TARBALL_URL="https://github.com/${GITHUB_REPOSITORY}/archive/refs/tags/v${VERSION}.tar.gz"
-            curl -fsSL -o tarball.tar.gz "$TARBALL_URL"
-            SHA=$(sha512sum tarball.tar.gz | awk '{print $1}')
-          else
-            VERSION="${{ inputs.version }}"
-            SHA="${{ inputs.sha512 }}"
-          fi
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "sha512=${SHA}"      >> "$GITHUB_OUTPUT"
-
-      - name: Patch port files with version + SHA
-        run: |
-          V="${{ steps.in.outputs.version }}"
-          SHA="${{ steps.in.outputs.sha512 }}"
-          # vcpkg.json — surgical sed so we don't reformat (vcpkg CI rejects
-          # any manifest not matching `vcpkg format-manifest` output).
-          sed -i -E "s/^(\s*\"version\":\s*)\"[^\"]+\"/\1\"${V}\"/" registry/ports/stellar/vcpkg.json
-          sed -i -E "s/^(\s*\"version\":\s*)\"[^\"]+\"/\1\"${V}\"/" packaging/vcpkg/vcpkg.json
-          # portfile.cmake — only the SHA512 line (anchored to avoid comments)
-          sed -i -E "s/^(\s*SHA512\s+)[0-9a-fA-F]+/\1${SHA}/" registry/ports/stellar/portfile.cmake
-          sed -i -E "s/^(\s*SHA512\s+)[0-9a-fA-F]+/\1${SHA}/" packaging/vcpkg/portfile.cmake
-
-      - name: Refresh versions/baseline.json
-        run: |
-          V="${{ steps.in.outputs.version }}"
-          jq --arg v "$V" '.default.stellar.baseline = $v' registry/versions/baseline.json > tmp && mv tmp registry/versions/baseline.json
-
-      - name: Append to versions/s-/stellar.json using current git-tree
-        run: |
-          V="${{ steps.in.outputs.version }}"
-          git config user.name  "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add registry/ports/stellar packaging/vcpkg registry/versions/baseline.json
-          git commit -m "chore(vcpkg): patch port for ${V}"
-
-          # vcpkg uses the tree hash of the ports/<name> directory as git-tree
-          TREE=$(git rev-parse HEAD:registry/ports/stellar)
-          jq --arg v "$V" --arg t "$TREE" \
-             '.versions = [{version:$v, "git-tree":$t, "port-version":0}] + (.versions | map(select(.version != $v)))' \
-             registry/versions/s-/stellar.json > tmp && mv tmp registry/versions/s-/stellar.json
-
-          git add registry/versions/s-/stellar.json
-          git commit --amend --no-edit
-          git push origin HEAD:master
-
-  # ------------------------------------------------------------------
-  # 2) Optionally open a PR against microsoft/vcpkg with the updated
-  #    port. Requires secret VCPKG_FORK_PAT (a PAT with repo scope on a
-  #    fork the user owns at <owner>/vcpkg).
-  # ------------------------------------------------------------------
-  submit-upstream-pr:
-    name: PR to microsoft/vcpkg
-    runs-on: ubuntu-24.04
-    needs: update-self-hosted-registry
-    if: (github.event_name == 'workflow_dispatch' && inputs.submit_upstream_pr == true) || github.event_name == 'release'
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Checkout fork of microsoft/vcpkg
-        env:
-          GH_TOKEN: ${{ secrets.VCPKG_FORK_PAT }}
-        run: |
-          if [[ -z "$GH_TOKEN" ]]; then
-            echo "::notice::VCPKG_FORK_PAT secret not set — skipping upstream PR."
+          set -euo pipefail
+          python3 scripts/packages.py check --version="$VERSION"
+          git clone --quiet --branch master "https://github.com/$GITHUB_REPOSITORY.git" candidate
+          git -C candidate merge-base --is-ancestor "$GITHUB_SHA" HEAD
+          if [[ "$(jq -r .version candidate/ports/stellar/vcpkg.json)" == "$VERSION" ]]; then
+            ref=$(awk '/^    REF /{gsub(/"/, "", $2); print $2}' candidate/ports/stellar/portfile.cmake)
+            [[ "$ref" =~ ^[0-9a-f]{40}$ ]]
+            git diff --exit-code "$ref" "$GITHUB_SHA" -- include CMakeLists.txt cmake LICENSE
+            echo "This version already points to the tested library."
             exit 0
           fi
-          git clone "https://x-access-token:${GH_TOKEN}@github.com/${{ secrets.VCPKG_FORK_OWNER }}/vcpkg.git" vcpkg-fork
-          cd vcpkg-fork
-          git remote add upstream https://github.com/microsoft/vcpkg.git
-          git fetch upstream master --depth=1
-          git checkout -B "stellar-${{ inputs.version || github.ref_name }}" upstream/master
-
-      - name: Copy port files + update versions
-        env:
-          GH_TOKEN: ${{ secrets.VCPKG_FORK_PAT }}
+          curl -fsSL --retry 3 "https://github.com/$GITHUB_REPOSITORY/archive/$GITHUB_SHA.tar.gz" -o source.tar.gz
+          python3 scripts/packages.py port --repo candidate --archive source.tar.gz --version="$VERSION"
+          git -C candidate -c user.name=github-actions[bot] -c user.email=41898282+github-actions[bot]@users.noreply.github.com \
+            commit -m "build: register stellar $VERSION"
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        if: steps.prepare.outputs.changed == 'true'
+        with:
+          repository: microsoft/vcpkg
+          ref: 62159a45e18f3a9ac0548628dcaf74fcb60c6ff9
+          path: vcpkg
+          persist-credentials: false
+      - name: Require a clean install before updating master
+        if: steps.prepare.outputs.changed == 'true'
         run: |
-          if [[ -z "$GH_TOKEN" ]]; then exit 0; fi
-          V="${{ inputs.version || github.ref_name }}"
-          V="${V#v}"
-          mkdir -p vcpkg-fork/ports/stellar
-          cp packaging/vcpkg/vcpkg.json packaging/vcpkg/portfile.cmake packaging/vcpkg/usage vcpkg-fork/ports/stellar/
+          ./vcpkg/bootstrap-vcpkg.sh -disableMetrics
+          python3 -B scripts/test_registry.py ./vcpkg --registry candidate
+      - name: Push the tested registry without rewriting history
+        if: steps.prepare.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: git -C candidate -c credential.helper= -c 'credential.helper=!gh auth git-credential' push origin HEAD:master
 
-          cd vcpkg-fork
-          git add ports/stellar
-          git -c user.name=github-actions -c user.email=actions@github.com commit -m "[stellar] add / update to ${V}"
-
-          TREE=$(git rev-parse HEAD:ports/stellar)
-          mkdir -p versions/s-
-          if [[ -f versions/s-/stellar.json ]]; then
-            jq --arg v "$V" --arg t "$TREE" \
-               '.versions = [{version:$v, "git-tree":$t, "port-version":0}] + (.versions | map(select(.version != $v)))' \
-               versions/s-/stellar.json > tmp && mv tmp versions/s-/stellar.json
-          else
-            echo "{\"versions\":[{\"version\":\"${V}\",\"git-tree\":\"${TREE}\",\"port-version\":0}]}" > versions/s-/stellar.json
-          fi
-
-          if [[ -f versions/baseline.json ]]; then
-            jq --arg v "$V" '.default.stellar = {baseline:$v, "port-version":0}' versions/baseline.json > tmp && mv tmp versions/baseline.json
-          fi
-          git add versions/
-          git -c user.name=github-actions -c user.email=actions@github.com commit -m "[stellar] update versions for ${V}"
-          git push -u origin "stellar-${V}"
-
-          gh pr create \
-            --repo microsoft/vcpkg \
-            --base master \
-            --head "${{ secrets.VCPKG_FORK_OWNER }}:stellar-${V}" \
-            --title "[stellar] add ${V}" \
-            --body  "Adds/updates port \`stellar\` to version ${V}.\n\nTarball SHA512 is pinned."
+  upstream:
+    needs: registry
+    if: inputs.submit_upstream_pr
+    runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Prepare upstream port against the current vcpkg tree
+        run: |
+          set -euo pipefail
+          python3 scripts/packages.py check --version="$VERSION"
+          git clone --depth=1 https://github.com/microsoft/vcpkg.git upstream
+          curl -fsSL --retry 3 "https://github.com/$GITHUB_REPOSITORY/archive/$GITHUB_SHA.tar.gz" -o source.tar.gz
+          python3 scripts/packages.py port --repo upstream --archive source.tar.gz --version="$VERSION"
+          git -C upstream -c user.name=github-actions[bot] -c user.email=41898282+github-actions[bot]@users.noreply.github.com \
+            commit -m "[stellar] add $VERSION"
+      - name: Submit verified port to microsoft/vcpkg
+        env:
+          GH_TOKEN: ${{ secrets.FORK_PAT }}
+          OWNER: ${{ secrets.FORK_OWNER }}
+        run: |
+          set -euo pipefail
+          [[ "$OWNER" =~ ^[a-zA-Z0-9-]+$ && -n "$GH_TOKEN" ]]
+          branch="stellar-$VERSION"
+          git -C upstream -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
+            push "https://github.com/$OWNER/vcpkg.git" "HEAD:refs/heads/$branch"
+          gh pr create --repo microsoft/vcpkg --base master --head "$OWNER:$branch" \
+            --title "[stellar] add $VERSION" --body "Add the verified Stellar $VERSION source archive."
