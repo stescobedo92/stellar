@@ -31,6 +31,44 @@ auto slug = ste::ToSlug("Hello, World! 100%");    // → "hello-world-100"
 - **Google Benchmark** comparing naive C++ (regex / multi-pass) vs. the
   optimized `ste::` version.
 
+## Planned for 0.3.0
+
+These six functions are available in this development branch. The install
+examples below still target the published 0.2.0 release.
+
+```cpp
+#include <array>
+#include <ste/ste.hpp>
+
+auto rows = ste::ParseCsv("north,1.5\nsouth,2\nnorth,3");
+auto price = ste::TryParseFloat<double>(rows.value().front()[1]); // 1.5
+auto totals = ste::AggregateBy(rows.value(),
+    [](const auto& row) { return std::string_view(row[0]); }, 0.0,
+    [](double sum, const auto& row) { return sum + ste::TryParseFloat(row[1]).value(); });
+// totals.at("north") == 4.5
+
+auto labels = ste::WhenAll(std::array{ste::ToSlugAsync("North Shop"),
+                                     ste::ToSlugAsync("South Shop")}).get();
+auto log = ste::Redact("user=Ada key=abc", {"Ada", "abc"}, "***");
+auto initial = ste::TruncateGraphemes("e\xCC\x81lan", 1); // e with its combining accent
+```
+
+The example uses known input. Check the returned `std::expected` and field
+counts before accessing data from external sources.
+
+| API | Contract |
+| --- | --- |
+| `TryParseFloat<T>(text)` | Parses a complete, finite decimal with an optional exponent. The default type is `double`. Rejects whitespace, leading plus, trailing data, range errors, NaN and infinity. Returns `std::expected<T, ParseFloatError>`. |
+| `ParseCsv(text, delimiter)` | Returns `std::expected<CsvRows, CsvError>` with owning strings. Handles doubled quotes, quoted line breaks, empty fields and CRLF, CR or LF records. The default delimiter is a comma. Empty input produces zero rows. Rows may differ in length. Errors include a zero-based byte offset. |
+| `AggregateBy(range, key, seed, reduce)` | Returns an unordered map with one accumulator per key. A fresh copy of the seed starts each group. The reducer receives the accumulator and the item. It may return the next value or update the accumulator in place and return `void`. String-view keys are copied. |
+| `WhenAll(futures)` | Move in a range of futures or pass shared futures. A single coordinator waits for all results in input order, including deferred work. Returns a future of a vector, or `std::future<void>` for void inputs. The first exception in input order propagates after all handles are processed. An invalid handle reports `std::future_error`. |
+| `Redact(text, secrets, mask)` | Replaces exact, case-sensitive byte sequences. Accepts a single literal, a list or a span of string views. Overlapping matches share one mask. Empty patterns are ignored. The default mask is `[REDACTED]`. Only the supplied values are covered, so include any encoded variants that can appear in the log. |
+| `TruncateGraphemes(text, limit)` | Returns up to `limit` extended grapheme clusters, preserving the original UTF-8 bytes. Invalid UTF-8 anywhere in the input returns `Utf8Error::InvalidInput`. Uses [Unicode 18.0 segmentation rules](https://www.unicode.org/reports/tr29/tr29-49.html#Grapheme_Cluster_Boundaries). |
+
+`ste::str` also provides `TryParseFloat`, `ParseCsv`, `Redact` and `TruncateGraphemes`.
+The [Unicode property table](include/ste/detail/grapheme_data.hpp) includes its
+license and can be regenerated offline with [the generator](scripts/generate_graphemes.py).
+
 ## New in 0.2.0
 
 ```cpp
@@ -105,8 +143,12 @@ auto sizes = ste::TransformAsync(fields, [](const auto& s) { return s.size(); },
 | `ste::EndsWithIgnoreCase(s, suffix)`        |
 | `ste::ContainsIgnoreCase(haystack, needle)` |
 | `ste::TryParseInt<T>(sv, base)`             |
+| `ste::TryParseFloat<T>(sv)`                 |
+| `ste::ParseCsv(sv, delimiter)`              |
+| `ste::Redact(sv, secrets, mask)`            |
 | `ste::Truncate(sv, max_len, ellipsis)`      |
 | `ste::TruncateUtf8(sv, max_bytes, suffix)`  |
+| `ste::TruncateGraphemes(sv, limit)`         |
 | `ste::PadLeft(sv, width, pad)`              |
 | `ste::PadRight(sv, width, pad)`             |
 | `ste::Repeat(sv, n)`                        |
@@ -130,6 +172,7 @@ auto sizes = ste::TransformAsync(fields, [](const auto& s) { return s.size(); },
 | `ste::DistinctBy(range, keyFn)`             |
 | `ste::GroupBy(range, keyFn)`                |
 | `ste::CountBy(range, keyFn)`                |
+| `ste::AggregateBy(range, keyFn, seed, reduce)` |
 | `ste::MinBy(range, projection)`             |
 | `ste::MaxBy(range, projection)`             |
 | `ste::ToDictionary(range, keyFn, valueFn)`  |
@@ -156,6 +199,7 @@ auto sizes = ste::TransformAsync(fields, [](const auto& s) { return s.size(); },
 | `ste::ToSlugAsync(s)`                       |
 | `ste::JoinAsync(range, formatter, sep)`     |
 | `ste::TransformAsync(range, fn, limit, token)` |
+| `ste::WhenAll(futures)`                     |
 | `ste::ToCamelCaseTask(s)`                   |
 | `ste::ToPascalCaseTask(s)`                  |
 | `ste::ToTitleCaseTask(s)`                   |

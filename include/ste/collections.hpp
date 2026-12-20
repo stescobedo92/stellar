@@ -165,6 +165,24 @@ template <std::ranges::input_range R, class KeyFn>
     return counts;
 }
 
+// Copy the initial value once per distinct key. The reducer can update the
+// accumulator in place (void) or return its replacement.
+template <std::ranges::input_range R, class KeyFn, class Seed, class Reduce>
+[[nodiscard]] inline auto AggregateBy(R&& range, KeyFn key, const Seed& seed, Reduce reduce) {
+    using Item = std::ranges::range_reference_t<R>;
+    using Key = detail::stored_value_t<std::invoke_result_t<KeyFn&, Item&>>;
+    using Value = detail::stored_value_t<Seed>;
+    std::unordered_map<Key, Value> groups;
+    for (auto&& item : range) {
+        auto& value = groups.try_emplace(Key(std::invoke(key, item)), seed).first->second;
+        if constexpr (std::is_void_v<std::invoke_result_t<Reduce&, Value&, Item&>>)
+            std::invoke(reduce, value, item);
+        else
+            value = std::invoke(reduce, value, item);
+    }
+    return groups;
+}
+
 // ============================================================================
 //  ToDictionary / ToUnorderedMap
 // ============================================================================

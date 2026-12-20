@@ -34,6 +34,7 @@
 #include <string_view>
 #include <system_error>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -262,6 +263,37 @@ JoinAsync(R&& range, Fn formatter, std::string separator = "") {
                 first = false;
             }
             return out;
+        });
+}
+
+// Drain every future, even after an error. A single coordinator observes
+// outcomes in input order, including deferred work and invalid handles.
+template <std::ranges::input_range R>
+    requires detail::range_of_futures_v<R>
+[[nodiscard]] inline auto WhenAll(R&& futures) {
+    return std::async(std::launch::async,
+        [pending = detail::snapshot(std::forward<R>(futures))]() mutable {
+            auto collect = [&](auto consume) {
+                std::exception_ptr first_error;
+                for (auto& future : pending) {
+                    try {
+                        if (!future.valid()) throw std::future_error(std::future_errc::no_state);
+                        consume(future);
+                    } catch (...) {
+                        if (!first_error) first_error = std::current_exception();
+                    }
+                }
+                if (first_error) std::rethrow_exception(first_error);
+            };
+            using Result = decltype(pending.front().get());
+            if constexpr (std::is_void_v<Result>) {
+                collect([](auto& future) { future.get(); });
+            } else {
+                std::vector<detail::stored_value_t<Result>> results;
+                results.reserve(pending.size());
+                collect([&](auto& future) { results.emplace_back(future.get()); });
+                return results;
+            }
         });
 }
 
