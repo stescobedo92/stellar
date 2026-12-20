@@ -39,11 +39,6 @@ namespace ste::detail {
     return c == ' ' || (c >= '\t' && c <= '\r');
 }
 
-[[nodiscard]] constexpr bool is_separator(char c) noexcept {
-    // Approximates C#'s char.IsSeparator for ASCII: whitespace-ish separators.
-    return c == ' ' || c == '\t' || c == '\xA0';
-}
-
 [[nodiscard]] constexpr char to_lower(char c) noexcept {
     return is_upper(c) ? static_cast<char>(c + ('a' - 'A')) : c;
 }

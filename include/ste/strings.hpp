@@ -57,7 +57,7 @@ namespace ste {
     out.reserve(name.size());
     bool need_upper = true;
     for (char ch : name) {
-        if (detail::is_space(ch) || detail::is_separator(ch)) {
+        if (detail::is_space(ch)) {
             need_upper = true;
             continue;
         }
@@ -73,7 +73,7 @@ namespace ste {
     out.reserve(name.size());
     bool capitalize = true;
     for (char ch : name) {
-        if (detail::is_space(ch) || detail::is_separator(ch)) {
+        if (detail::is_space(ch)) {
             capitalize = true;
             continue;
         }
@@ -114,7 +114,7 @@ template <bool Upper>
     bool started = false;
     char last = '\0';
     for (char ch : name) {
-        if (detail::is_space(ch) || detail::is_separator(ch)) {
+        if (detail::is_space(ch)) {
             if (started && !out.empty() && out.back() != '-') out.push_back('-');
             started = true;
             last = ch;
@@ -325,10 +325,19 @@ template <std::same_as<char>... Chars>
 
 [[nodiscard]] inline std::string Repeat(std::string_view s, std::size_t n) {
     std::string out;
+    if (s.empty() || n == 0) return out;
+    if (n > out.max_size() / s.size())
+        throw std::length_error("Repeat: result too large");
     out.reserve(s.size() * n);
     for (std::size_t i = 0; i < n; ++i) out.append(s);
     return out;
 }
+
+// A borrowed result must never silently outlive a temporary owning string.
+template <detail::temporary_string S>
+std::string_view Left(S&&, std::size_t) = delete;
+template <detail::temporary_string S>
+std::string_view Right(S&&, std::size_t) = delete;
 
 [[nodiscard]] constexpr std::string_view Left(std::string_view s, std::size_t n) noexcept {
     return s.substr(0, std::min(n, s.size()));
@@ -384,6 +393,11 @@ template <std::same_as<char>... Chars>
 //  Extras — Split (eager std::vector<string_view>) and SplitView (lazy range)
 // ============================================================================
 
+template <detail::temporary_string S>
+void Split(S&&, char, bool = true) = delete;
+template <detail::temporary_string S>
+void SplitView(S&&, char) = delete;
+
 [[nodiscard]] inline std::vector<std::string_view> Split(std::string_view s, char sep,
                                                          bool keep_empty = true) {
     std::vector<std::string_view> out;
@@ -394,14 +408,14 @@ template <std::same_as<char>... Chars>
             start = i + 1;
         }
     }
-    if (keep_empty || start < s.size()) out.emplace_back(s.data() + start, s.size() - start);
+    if (keep_empty || start < s.size()) out.emplace_back(s.substr(start));
     return out;
 }
 
 // Lazy lightweight split — returns a std::ranges::split_view-like range.
 [[nodiscard]] inline auto SplitView(std::string_view s, char sep) {
     return s | std::views::split(sep) | std::views::transform([](auto&& sub) {
-        return std::string_view(&*sub.begin(), static_cast<std::size_t>(std::ranges::distance(sub)));
+        return std::string_view(sub.data(), sub.size());
     });
 }
 
@@ -497,6 +511,10 @@ inline constexpr auto b64_decode_table = make_b64_decode_table();
     std::string out;
     out.reserve((input.size() / 4) * 3);
     for (std::size_t i = 0; i < input.size(); i += 4) {
+        const bool pad2 = input[i + 2] == '=';
+        const bool pad3 = input[i + 3] == '=';
+        if (input[i] == '=' || input[i + 1] == '=' || (pad2 && !pad3) ||
+            (pad3 && i + 4 != input.size())) return std::nullopt;
         std::int32_t v[4];
         for (int k = 0; k < 4; ++k) {
             char c = input[i + k];
@@ -505,9 +523,12 @@ inline constexpr auto b64_decode_table = make_b64_decode_table();
             if (d < 0) return std::nullopt;
             v[k] = d;
         }
+        // RFC 4648 canonical form requires all unused bits to be zero.
+        if ((pad2 && (v[1] & 15) != 0) || (pad3 && !pad2 && (v[2] & 3) != 0))
+            return std::nullopt;
         out.push_back(static_cast<char>((v[0] << 2) | (v[1] >> 4)));
-        if (input[i + 2] != '=') out.push_back(static_cast<char>(((v[1] & 0x0F) << 4) | (v[2] >> 2)));
-        if (input[i + 3] != '=') out.push_back(static_cast<char>(((v[2] & 0x03) << 6) | v[3]));
+        if (!pad2) out.push_back(static_cast<char>(((v[1] & 0x0F) << 4) | (v[2] >> 2)));
+        if (!pad3) out.push_back(static_cast<char>(((v[2] & 0x03) << 6) | v[3]));
     }
     return out;
 }
@@ -596,8 +617,10 @@ public:
     [[nodiscard]] str PadLeft(std::size_t w, char c = ' ')                  const { return str(ste::PadLeft(*this, w, c)); }
     [[nodiscard]] str PadRight(std::size_t w, char c = ' ')                 const { return str(ste::PadRight(*this, w, c)); }
     [[nodiscard]] str Repeat(std::size_t n) const { return str(ste::Repeat(*this, n)); }
-    [[nodiscard]] std::string_view Left(std::size_t n)  const noexcept { return ste::Left(*this, n); }
-    [[nodiscard]] std::string_view Right(std::size_t n) const noexcept { return ste::Right(*this, n); }
+    [[nodiscard]] std::string_view Left(std::size_t n)  const & noexcept { return ste::Left(*this, n); }
+    [[nodiscard]] std::string_view Right(std::size_t n) const & noexcept { return ste::Right(*this, n); }
+    std::string_view Left(std::size_t) const && = delete;
+    std::string_view Right(std::size_t) const && = delete;
 
     [[nodiscard]] bool IsNumeric()       const noexcept { return ste::IsNumeric(*this); }
     [[nodiscard]] bool IsAlpha()         const noexcept { return ste::IsAlpha(*this); }
@@ -605,9 +628,10 @@ public:
     [[nodiscard]] std::size_t WordCount() const noexcept { return ste::WordCount(*this); }
     [[nodiscard]] std::size_t LineCount() const noexcept { return ste::LineCount(*this); }
 
-    [[nodiscard]] std::vector<std::string_view> Split(char sep, bool keep_empty = true) const {
+    [[nodiscard]] std::vector<std::string_view> Split(char sep, bool keep_empty = true) const & {
         return ste::Split(*this, sep, keep_empty);
     }
+    void Split(char, bool = true) const && = delete;
     [[nodiscard]] str ReplaceAll(std::string_view from, std::string_view to) const {
         return str(ste::ReplaceAll(*this, from, to));
     }

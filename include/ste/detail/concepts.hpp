@@ -11,6 +11,17 @@
 
 namespace ste::detail {
 
+// Deleted overloads use a constrained forwarding reference so literals and
+// existing string_views remain unambiguous.
+template <class T>
+concept temporary_string = std::derived_from<std::remove_cvref_t<T>, std::string>
+                        && !std::is_lvalue_reference_v<T>;
+
+template <class T>
+using stored_value_t = std::conditional_t<
+    std::same_as<std::remove_cvref_t<T>, std::string_view>,
+    std::string, std::remove_cvref_t<T>>;
+
 // Anything implicitly convertible to std::string_view (std::string, literals, etc.)
 template <class T>
 concept string_like = std::convertible_to<const T&, std::string_view>;

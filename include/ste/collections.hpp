@@ -58,13 +58,20 @@ template <std::ranges::input_range R>
     std::vector<std::vector<T>> out;
     if (size == 0) return out;
     std::vector<T> current;
-    current.reserve(size);
+    std::size_t remaining = 0;
+    if constexpr (std::ranges::sized_range<R>) remaining = std::ranges::size(range);
     for (auto&& v : range) {
+        if constexpr (std::ranges::sized_range<R>) {
+            if (current.empty()) {
+                const auto capacity = std::min(size, remaining);
+                current.reserve(capacity);
+                remaining -= capacity;
+            }
+        }
         current.emplace_back(std::forward<decltype(v)>(v));
         if (current.size() == size) {
             out.emplace_back(std::move(current));
             current.clear();
-            current.reserve(size);
         }
     }
     if (!current.empty()) out.emplace_back(std::move(current));
@@ -93,12 +100,11 @@ template <std::ranges::input_range R, class Pred>
 template <std::ranges::input_range R, class KeyFn>
 [[nodiscard]] inline auto DistinctBy(R&& range, KeyFn key) {
     using T   = std::ranges::range_value_t<R>;
-    using Key = std::remove_cvref_t<std::invoke_result_t<KeyFn&, T const&>>;
+    using Key = detail::stored_value_t<std::invoke_result_t<KeyFn&, T const&>>;
     std::unordered_set<Key> seen;
     std::vector<T> out;
     for (auto&& v : range) {
-        auto k = key(v);
-        if (seen.insert(k).second) out.emplace_back(std::forward<decltype(v)>(v));
+        if (seen.emplace(key(v)).second) out.emplace_back(std::forward<decltype(v)>(v));
     }
     return out;
 }
@@ -142,10 +148,10 @@ template <std::ranges::input_range R, class Proj>
 template <std::ranges::input_range R, class KeyFn>
 [[nodiscard]] inline auto GroupBy(R&& range, KeyFn key) {
     using T   = std::ranges::range_value_t<R>;
-    using Key = std::remove_cvref_t<std::invoke_result_t<KeyFn&, T const&>>;
+    using Key = detail::stored_value_t<std::invoke_result_t<KeyFn&, T const&>>;
     std::unordered_map<Key, std::vector<T>> out;
     for (auto&& v : range) {
-        out[key(v)].emplace_back(std::forward<decltype(v)>(v));
+        out[Key(key(v))].emplace_back(std::forward<decltype(v)>(v));
     }
     return out;
 }
@@ -157,8 +163,8 @@ template <std::ranges::input_range R, class KeyFn>
 template <std::ranges::input_range R, class KeyFn, class ValueFn>
 [[nodiscard]] inline auto ToDictionary(R&& range, KeyFn key, ValueFn value) {
     using T   = std::ranges::range_value_t<R>;
-    using Key = std::remove_cvref_t<std::invoke_result_t<KeyFn&,   T const&>>;
-    using Val = std::remove_cvref_t<std::invoke_result_t<ValueFn&, T const&>>;
+    using Key = detail::stored_value_t<std::invoke_result_t<KeyFn&,   T const&>>;
+    using Val = detail::stored_value_t<std::invoke_result_t<ValueFn&, T const&>>;
     std::unordered_map<Key, Val> out;
     for (auto&& v : range) out.emplace(key(v), value(v));
     return out;

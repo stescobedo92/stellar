@@ -12,6 +12,7 @@
 #include <format>
 #include <functional>
 #include <ranges>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -39,6 +40,17 @@ public:
 
     // -- Repetition ---------------------------------------------------------
     StringBuilder& AppendRepeated(std::string_view value, std::size_t count) {
+        if (value.empty() || count == 0) return *this;
+        if (count > (buffer_.max_size() - buffer_.size()) / value.size())
+            throw std::length_error("AppendRepeated: result too large");
+        // A subview of this builder must survive both reserve and append.
+        std::string copy;
+        const std::less<const char*> before;
+        if (!before(value.data(), buffer_.data()) &&
+            !before(buffer_.data() + buffer_.size(), value.data())) {
+            copy.assign(value);
+            value = copy;
+        }
         buffer_.reserve(buffer_.size() + value.size() * count);
         for (std::size_t i = 0; i < count; ++i) buffer_.append(value);
         return *this;
@@ -112,8 +124,11 @@ public:
     // -- Access / mutation --------------------------------------------------
     [[nodiscard]] std::size_t      Length() const noexcept   { return buffer_.size(); }
     [[nodiscard]] bool             Empty()  const noexcept   { return buffer_.empty(); }
-    [[nodiscard]] std::string_view View()   const noexcept   { return buffer_; }
-    [[nodiscard]] const std::string& ToString() const noexcept { return buffer_; }
+    [[nodiscard]] std::string_view View() const & noexcept { return buffer_; }
+    std::string_view View() const && = delete;
+    [[nodiscard]] const std::string& ToString() const & noexcept { return buffer_; }
+    [[nodiscard]] std::string ToString() && noexcept { return std::move(buffer_); }
+    [[nodiscard]] std::string ToString() const && { return buffer_; }
     [[nodiscard]] std::string MoveToString() noexcept { return std::move(buffer_); }
 
     void Clear()  noexcept { buffer_.clear(); }

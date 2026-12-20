@@ -15,20 +15,22 @@
 //     suspend-never for the initial suspend, symmetric transfer via
 //     final_suspend). Enough to compose async pipelines in user code.
 //
-//  JoinAsync also supports IAsyncEnumerable<T> semantics via a
-//  std::generator<std::future<Item>> input (polls each future in order).
+//  JoinAsync snapshots its input before returning. Futures are awaited in order.
 #pragma once
 
+#include <condition_variable>
 #include <coroutine>
 #include <exception>
 #include <functional>
 #include <future>
+#include <mutex>
 #include <optional>
 #include <ranges>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #include "strings.hpp"
 
@@ -44,7 +46,11 @@ public:
     struct promise_type {
         std::optional<T> value;
         std::exception_ptr error;
-        std::coroutine_handle<> continuation;
+        std::mutex mutex;
+        std::condition_variable completed;
+        std::coroutine_handle<> continuation{};
+        bool finished = false;
+        bool abandoned = false;
 
         Task get_return_object() noexcept {
             return Task{std::coroutine_handle<promise_type>::from_promise(*this)};
@@ -54,8 +60,19 @@ public:
         struct final_awaiter {
             bool await_ready() noexcept { return false; }
             std::coroutine_handle<> await_suspend(std::coroutine_handle<promise_type> h) noexcept {
-                auto cont = h.promise().continuation;
-                return cont ? cont : std::noop_coroutine();
+                auto& p = h.promise();
+                std::unique_lock lock(p.mutex);
+                if (p.abandoned) {
+                    // The pending producer owns the frame until final suspension.
+                    lock.unlock();
+                    h.destroy();
+                    return std::noop_coroutine();
+                }
+                p.finished = true;
+                p.completed.notify_one();
+                // Copy the continuation before releasing the lock. The consumer
+                // can destroy the suspended frame immediately after unlock.
+                return p.continuation ? p.continuation : std::noop_coroutine();
             }
             void await_resume() noexcept {}
         };
@@ -71,37 +88,73 @@ public:
     Task(const Task&)            = delete;
     Task& operator=(const Task&) = delete;
     Task(Task&& o) noexcept : handle_(std::exchange(o.handle_, nullptr)) {}
-    Task& operator=(Task&& o) noexcept {
-        if (this != &o) { if (handle_) handle_.destroy(); handle_ = std::exchange(o.handle_, nullptr); }
+    Task& operator=(Task&& other) noexcept {
+        if (this != &other) {
+            reset();
+            handle_ = std::exchange(other.handle_, nullptr);
+        }
         return *this;
     }
-    ~Task() { if (handle_) handle_.destroy(); }
+    ~Task() { reset(); }
 
-    [[nodiscard]] bool Ready() const noexcept { return handle_ && handle_.done(); }
-
-    // Awaitable interface — allows `co_await task;`
-    bool await_ready() const noexcept { return !handle_ || handle_.done(); }
-    void await_suspend(std::coroutine_handle<> waiter) noexcept {
-        handle_.promise().continuation = waiter;
-    }
-    T    await_resume() {
-        if (handle_.promise().error) std::rethrow_exception(handle_.promise().error);
-        return std::move(*handle_.promise().value);
+    [[nodiscard]] bool Ready() const {
+        if (!handle_) return false;
+        auto& p = handle_.promise();
+        std::lock_guard lock(p.mutex);
+        return p.finished;
     }
 
-    // Blocking access (for top-level callers who aren't in a coroutine).
-    T Get() {
-        if (!handle_.done()) {
-            // Spin-free wait: promise_type should have resumed synchronously
-            // because initial_suspend is suspend_never; if not, user provided a
-            // body that suspends — in that case we just busy-wait briefly.
-            while (!handle_.done()) std::this_thread::yield();
-        }
-        if (handle_.promise().error) std::rethrow_exception(handle_.promise().error);
-        return std::move(*handle_.promise().value);
+    // Like std::future, each task has a single consumer. The awaiting
+    // coroutine owns the task even if the caller moves or drops its wrapper.
+    Task operator co_await() noexcept { return std::move(*this); }
+
+    bool await_ready() const {
+        require_state();
+        return Ready();
     }
+    bool await_suspend(std::coroutine_handle<> waiter) {
+        require_state();
+        auto& p = handle_.promise();
+        std::lock_guard lock(p.mutex);
+        if (p.finished) return false;
+        p.continuation = waiter;
+        return true;
+    }
+    T await_resume() { return consume(false); }
+    T Get() { return consume(true); }
 
 private:
+    void require_state() const {
+        if (!handle_) throw std::future_error(std::future_errc::no_state);
+    }
+
+    T consume(bool wait) {
+        require_state();
+        Task owner(std::move(*this));
+        auto& p = owner.handle_.promise();
+        {
+            std::unique_lock lock(p.mutex);
+            if (wait) p.completed.wait(lock, [&] { return p.finished; });
+            if (!p.finished) throw std::future_error(std::future_errc::no_state);
+        }
+        if (p.error) std::rethrow_exception(p.error);
+        return std::move(p.value.value());
+    }
+
+    void reset() noexcept {
+        if (!handle_) return;
+        auto& p = handle_.promise();
+        {
+            std::lock_guard lock(p.mutex);
+            if (!p.finished) {
+                p.abandoned = true;
+                p.continuation = {};
+                return;
+            }
+        }
+        handle_.destroy();
+    }
+
     std::coroutine_handle<promise_type> handle_{};
 };
 
@@ -144,15 +197,38 @@ struct is_future<std::shared_future<T>> : std::true_type {};
 template <class R>
 inline constexpr bool range_of_futures_v =
     is_future<std::remove_cvref_t<std::ranges::range_value_t<R>>>::value;
+
+// Owning the range object alone does not own the elements of a span, a
+// transform view, or a vector of string_views. Copy those before launching.
+template <std::ranges::input_range R>
+auto snapshot(R&& range) {
+    using T = stored_value_t<std::ranges::range_value_t<R>>;
+    if constexpr (std::same_as<std::remove_cvref_t<R>, std::vector<T>>) {
+        return std::forward<R>(range);
+    } else {
+        std::vector<T> values;
+        if constexpr (std::ranges::sized_range<R>) values.reserve(std::ranges::size(range));
+        for (auto&& item : range) {
+            if constexpr (!std::ranges::borrowed_range<R> &&
+                          (!std::ranges::view<std::remove_cvref_t<R>> ||
+                           !std::is_lvalue_reference_v<decltype(item)>))
+                values.emplace_back(std::move(item));
+            else
+                values.emplace_back(item);
+        }
+        return values;
+    }
+}
 }  // namespace detail
 
 // (a) Plain-value range.
 template <std::ranges::input_range R, class Fn>
     requires (!detail::range_of_futures_v<R>)
 [[nodiscard]] inline std::future<std::string>
-JoinAsync(R range, Fn formatter, std::string separator = "") {
+JoinAsync(R&& range, Fn formatter, std::string separator = "") {
     return std::async(std::launch::async,
-        [r = std::move(range), f = std::move(formatter), sep = std::move(separator)]() mutable {
+        [r = detail::snapshot(std::forward<R>(range)), f = std::move(formatter),
+         sep = std::move(separator)]() mutable {
             std::string out;
             bool first = true;
             for (auto&& item : r) {
@@ -168,9 +244,10 @@ JoinAsync(R range, Fn formatter, std::string separator = "") {
 template <std::ranges::input_range R, class Fn>
     requires detail::range_of_futures_v<R>
 [[nodiscard]] inline std::future<std::string>
-JoinAsync(R range, Fn formatter, std::string separator = "") {
+JoinAsync(R&& range, Fn formatter, std::string separator = "") {
     return std::async(std::launch::async,
-        [r = std::move(range), f = std::move(formatter), sep = std::move(separator)]() mutable {
+        [r = detail::snapshot(std::forward<R>(range)), f = std::move(formatter),
+         sep = std::move(separator)]() mutable {
             std::string out;
             bool first = true;
             for (auto&& fut : r) {
