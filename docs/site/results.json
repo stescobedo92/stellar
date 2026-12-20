@@ -1,0 +1,14 @@
+{
+  "async": "blue-sky | red-sun | dark-moon\noperation_canceled",
+  "builder": "Batch 17\n------------\nok=023\nrejected=1",
+  "collections": "north=2 south=1 rejected=1\nmax=11 (7)\nbatches=2",
+  "encoding": "QQBC -> 3 bytes\nTQ=A -> invalid",
+  "hello": "Solar Panel 42!\n/products/solar-panel-42",
+  "pipeline": "ids=[41,42,43]\nready=2 hold=1 rejected=2",
+  "preview": "south=5.5 kg\nnorth-west | south\nuser=*** key=***\n3 bytes",
+  "records": "42 / ready / box|blue\n42kg -> TrailingCharacters\n-1 -> InvalidFormat\n256 -> OutOfRange",
+  "search": "sensor -> 1\nsensors -> 2",
+  "tasks": "[Lunar Base]\nno_state",
+  "text": "client order ID\nClientOrderId\nclient_order_id\nclient-order-id",
+  "utf8": "5 -> caf! (4 bytes)\n6 -> café! (6 bytes)\nInvalidInput"
+}
