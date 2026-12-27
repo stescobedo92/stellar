@@ -7,6 +7,7 @@ add_executable(stellar_tests
     test_async.cpp
     test_safety.cpp
     test_extensions.cpp
+    test_utilities.cpp
 )
 
 target_link_libraries(stellar_tests PRIVATE

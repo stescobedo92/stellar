@@ -15,13 +15,16 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <initializer_list>
 #include <iterator>
 #include <optional>
 #include <ranges>
 #include <regex>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -29,8 +32,10 @@
 #include <utility>
 #include <vector>
 
+#include "csv.hpp"
 #include "detail/ascii.hpp"
 #include "detail/concepts.hpp"
+#include "detail/graphemes.hpp"
 
 namespace ste {
 
@@ -311,29 +316,54 @@ template <std::same_as<char>... Chars>
 enum class Utf8Error { InvalidInput, InvalidSuffix };
 
 namespace detail {
+inline std::optional<char32_t> next_utf8(std::string_view s, std::size_t& i) noexcept {
+    const auto lead = static_cast<unsigned char>(s[i++]);
+    if (lead < 0x80) return lead;
+    if (lead < 0xC2 || lead > 0xF4) return std::nullopt;
+    const std::size_t count = lead < 0xE0 ? 1 : lead < 0xF0 ? 2 : 3;
+    if (s.size() - i < count) return std::nullopt;
+    const auto second = static_cast<unsigned char>(s[i]);
+    // Exclude overlong encodings, UTF-16 surrogates and values above U+10FFFF.
+    if ((lead == 0xE0 && second < 0xA0) || (lead == 0xED && second > 0x9F) ||
+        (lead == 0xF0 && second < 0x90) || (lead == 0xF4 && second > 0x8F))
+        return std::nullopt;
+    char32_t cp = lead & (0x3Fu >> count);
+    for (std::size_t j = 0; j < count; ++j) {
+        const auto byte = static_cast<unsigned char>(s[i++]);
+        if ((byte & 0xC0) != 0x80) return std::nullopt;
+        cp = (cp << 6) | (byte & 0x3Fu);
+    }
+    return cp;
+}
+
 // Validate all bytes, including the discarded tail. The returned index is the
 // last complete code point boundary at or before the requested byte limit.
 inline std::optional<std::size_t> utf8_prefix(std::string_view s, std::size_t limit) noexcept {
     std::size_t boundary = 0;
     for (std::size_t i = 0; i < s.size();) {
-        const auto lead = static_cast<unsigned char>(s[i++]);
-        if (lead >= 0x80) {
-            if (lead < 0xC2 || lead > 0xF4) return std::nullopt;
-            const std::size_t count = lead < 0xE0 ? 1 : lead < 0xF0 ? 2 : 3;
-            if (s.size() - i < count) return std::nullopt;
-            const auto second = static_cast<unsigned char>(s[i]);
-            // Exclude overlong encodings, UTF-16 surrogates and values above U+10FFFF.
-            if ((lead == 0xE0 && second < 0xA0) || (lead == 0xED && second > 0x9F) ||
-                (lead == 0xF0 && second < 0x90) || (lead == 0xF4 && second > 0x8F))
-                return std::nullopt;
-            for (std::size_t j = 0; j < count; ++j)
-                if ((static_cast<unsigned char>(s[i++]) & 0xC0) != 0x80) return std::nullopt;
-        }
+        if (!next_utf8(s, i)) return std::nullopt;
         if (i <= limit) boundary = i;
     }
     return boundary;
 }
 }  // namespace detail
+
+[[nodiscard]] inline std::expected<std::string, Utf8Error>
+TruncateGraphemes(std::string_view input, std::size_t max_clusters) {
+    detail::grapheme_breaker breaker;
+    std::size_t end = input.size();
+    for (std::size_t i = 0; i < input.size();) {
+        const auto start = i;
+        const auto cp = detail::next_utf8(input, i);
+        if (!cp) return std::unexpected(Utf8Error::InvalidInput);
+        // Once the cut is known only UTF-8 validation remains.
+        if (end == input.size() && breaker.starts_cluster(*cp)) {
+            if (max_clusters == 0) end = start;
+            else --max_clusters;
+        }
+    }
+    return std::string(input.substr(0, end));
+}
 
 [[nodiscard]] inline std::expected<std::string, Utf8Error>
 TruncateUtf8(std::string_view input, std::size_t max_bytes, std::string_view suffix = "...") {
@@ -411,6 +441,24 @@ TryParseInt(std::string_view input, int base = 10) noexcept {
     return value;
 }
 
+enum class ParseFloatError { InvalidFormat, OutOfRange, TrailingCharacters, NonFinite };
+
+template <std::floating_point T = double>
+    requires (std::same_as<T, std::remove_cv_t<T>> &&
+              requires(const char* p, T& v) { std::from_chars(p, p, v, std::chars_format::general); })
+[[nodiscard]] inline std::expected<T, ParseFloatError>
+TryParseFloat(std::string_view input) noexcept {
+    if (input.empty()) return std::unexpected(ParseFloatError::InvalidFormat);
+    T value{};
+    const auto* last = input.data() + input.size();
+    const auto [ptr, ec] = std::from_chars(input.data(), last, value, std::chars_format::general);
+    if (ec == std::errc::result_out_of_range) return std::unexpected(ParseFloatError::OutOfRange);
+    if (ec != std::errc{}) return std::unexpected(ParseFloatError::InvalidFormat);
+    if (ptr != last) return std::unexpected(ParseFloatError::TrailingCharacters);
+    if (!std::isfinite(value)) return std::unexpected(ParseFloatError::NonFinite);
+    return value;
+}
+
 [[nodiscard]] constexpr bool IsNumeric(std::string_view s) noexcept {
     if (s.empty()) return false;
     for (char c : s)
@@ -470,6 +518,37 @@ void SplitView(S&&, char) = delete;
     }
     if (keep_empty || start < s.size()) out.emplace_back(s.substr(start));
     return out;
+}
+
+// Match literals against the original text. A match starting inside another
+// match can extend its mask. This makes overlapping secrets order-independent.
+[[nodiscard]] inline std::string Redact(std::string_view input, std::span<const std::string_view> secrets,
+                                        std::string_view mask = "[REDACTED]") {
+    std::string result;
+    std::size_t covered = 0;
+    for (std::size_t pos = 0; pos < input.size(); ++pos) {
+        const auto previous_end = covered;
+        for (auto secret : secrets) {
+            if (secret.empty() || (pos < covered && secret.size() <= covered - pos)) continue;
+            if (input.substr(pos).starts_with(secret)) covered = pos + secret.size();
+        }
+        if (pos >= previous_end && pos < covered) {
+            result.append(input.substr(previous_end, pos - previous_end));
+            result.append(mask);
+        }
+    }
+    result.append(input.substr(covered));
+    return result;
+}
+
+[[nodiscard]] inline std::string Redact(std::string_view input, std::initializer_list<std::string_view> secrets,
+                                        std::string_view mask = "[REDACTED]") {
+    return Redact(input, std::span<const std::string_view>(secrets.begin(), secrets.size()), mask);
+}
+
+[[nodiscard]] inline std::string Redact(std::string_view input, std::string_view secret,
+                                        std::string_view mask = "[REDACTED]") {
+    return Redact(input, {secret}, mask);
 }
 
 // Preserve empty fields. With a finite limit the last field owns the unsplit tail.
@@ -758,8 +837,27 @@ public:
     [[nodiscard]] auto TryParseInt(int base = 10) const noexcept {
         return ste::TryParseInt<T>(*this, base);
     }
+    template <std::floating_point T = double>
+    [[nodiscard]] auto TryParseFloat() const noexcept {
+        return ste::TryParseFloat<T>(*this);
+    }
+    [[nodiscard]] auto ParseCsv(char delimiter = ',') const { return ste::ParseCsv(*this, delimiter); }
+    [[nodiscard]] str Redact(std::span<const std::string_view> secrets,
+                             std::string_view mask = "[REDACTED]") const {
+        return str(ste::Redact(*this, secrets, mask));
+    }
+    [[nodiscard]] str Redact(std::initializer_list<std::string_view> secrets,
+                             std::string_view mask = "[REDACTED]") const {
+        return str(ste::Redact(*this, secrets, mask));
+    }
+    [[nodiscard]] str Redact(std::string_view secret, std::string_view mask = "[REDACTED]") const {
+        return str(ste::Redact(*this, secret, mask));
+    }
     [[nodiscard]] auto TruncateUtf8(std::size_t bytes, std::string_view suffix = "...") const {
         return ste::TruncateUtf8(*this, bytes, suffix);
+    }
+    [[nodiscard]] auto TruncateGraphemes(std::size_t max_clusters) const {
+        return ste::TruncateGraphemes(*this, max_clusters);
     }
     [[nodiscard]] auto LevenshteinAtMost(std::string_view other, std::size_t k) const {
         return ste::LevenshteinAtMost(*this, other, k);
